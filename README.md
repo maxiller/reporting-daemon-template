@@ -1,4 +1,4 @@
-# agent-daemon-template
+# reporting-daemon-template
 
 Шаблон для быстрого старта одноразового демона (one-shot job), который пишет
 AI-агент по спекам OpenSpec. Готовый образ уезжает в контейнер на хосте через
