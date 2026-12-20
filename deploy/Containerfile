@@ -1,0 +1,25 @@
+# Build with:  podman build -t localhost/mydaemon:latest -f deploy/Containerfile .
+FROM python:3.13-slim
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    MYDAEMON_CONFIG=/etc/mydaemon/config.yaml \
+    MYDAEMON_STATE_DIR=/var/lib/mydaemon
+
+WORKDIR /app
+
+COPY pyproject.toml ./
+COPY src ./src
+RUN pip install . && rm -rf /app/src /app/pyproject.toml
+
+# Runtime user (no shell, no home writes) and the state directory it owns.
+# uid 1001 is mapped to the deploy user by UserNS=keep-id in the quadlet unit.
+RUN useradd --system --uid 1001 --home-dir /app --shell /usr/sbin/nologin mydaemon \
+    && mkdir -p /var/lib/mydaemon \
+    && chown 1001:1001 /var/lib/mydaemon
+
+USER 1001
+
+ENTRYPOINT ["mydaemon"]

@@ -1,0 +1,220 @@
+# Build -> GHCR -> deploy over SSH to rootless podman + quadlet.
+#
+# build  (GitHub-hosted ubuntu-latest): unit tests, podman build, push
+#        ghcr.io/<owner>/<repo>:{latest,sha} with the run's GITHUB_TOKEN.
+# deploy (self-hosted runner, label from vars.DEPLOY_RUNNER, default `uveon`):
+#        the in-house runner is containerised and has only ssh - no podman, no
+#        sudo - so everything container-related happens on the deploy host.
+#
+# Nothing from the repository stays on the host except the quadlet units in
+# ~/.config. The app config (~/.config/<app>/config.yaml) is created by the
+# operator on the host and only validated here with --check.
+#
+# Repository secrets (scripts/set-secrets.sh): DEPLOY_HOST, DEPLOY_USER,
+# DEPLOY_SSH_KEY, optional DEPLOY_PORT, DEPLOY_KNOWN_HOSTS.
+# Repository variables (optional): DEPLOY_RUNNER (runner label), APP_NAME
+# (defaults to the repository name).
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Ad-hoc run with --dry-run after deploy (output goes to the log)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  APP: ${{ vars.APP_NAME || github.event.repository.name }}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Unit tests
+        run: pip install -q ".[dev]" && pytest -q
+
+  build:
+    needs: test
+    # No image/deploy for PRs and for the template repository itself.
+    if: github.event_name != 'pull_request' && !github.event.repository.is_template
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Compute image name
+        id: meta
+        run: |
+          set -euo pipefail
+          image="ghcr.io/$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push the image to GHCR
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          IMAGE: ${{ steps.meta.outputs.image }}
+        run: |
+          set -euo pipefail
+          podman --version
+          printf '%s\n' "$GITHUB_TOKEN" \
+            | podman login ghcr.io -u "${{ github.actor }}" --password-stdin
+          podman build -t "$IMAGE:latest" -t "$IMAGE:${{ github.sha }}" -f deploy/Containerfile .
+          podman push "$IMAGE:latest"
+          podman push "$IMAGE:${{ github.sha }}"
+          podman logout ghcr.io || true
+
+  deploy:
+    needs: build
+    runs-on: ${{ vars.DEPLOY_RUNNER || 'uveon' }}
+    timeout-minutes: 30
+    env:
+      IMAGE: ${{ needs.build.outputs.image }}:latest
+    steps:
+      # Fresh checkout: the self-hosted workspace may hold an older run.
+      - uses: actions/checkout@v6
+
+      - name: Set up SSH access to the deploy host
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          for var in DEPLOY_HOST DEPLOY_USER DEPLOY_SSH_KEY; do
+            if [[ -z "${!var}" ]]; then
+              echo "::error::$var is not set - run scripts/set-secrets.sh (see deploy/README.md)" >&2
+              exit 1
+            fi
+          done
+          ssh_dir="$RUNNER_TEMP/deploy_ssh"
+          mkdir -p "$ssh_dir" && chmod 700 "$ssh_dir"
+          printf '%s\n' "$DEPLOY_SSH_KEY" > "$ssh_dir/id_deploy"
+          chmod 600 "$ssh_dir/id_deploy"
+          if ! head -n 1 "$ssh_dir/id_deploy" | grep -q "PRIVATE KEY"; then
+            echo "::error::DEPLOY_SSH_KEY does not look like a private key" >&2
+            exit 1
+          fi
+          checking="yes"
+          if [[ -n "$DEPLOY_KNOWN_HOSTS" ]]; then
+            printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
+          else
+            : > "$ssh_dir/known_hosts"
+            checking="accept-new"
+            echo "::warning::DEPLOY_KNOWN_HOSTS is not set - host key is pinned on first connection (accept-new)"
+          fi
+          cat > "$RUNNER_TEMP/ssh_config" <<EOF
+          Host deploy-target
+            HostName $DEPLOY_HOST
+            User $DEPLOY_USER
+            Port ${DEPLOY_PORT:-22}
+            IdentityFile $ssh_dir/id_deploy
+            IdentitiesOnly yes
+            UserKnownHostsFile $ssh_dir/known_hosts
+            StrictHostKeyChecking $checking
+            BatchMode yes
+          EOF
+          chmod 600 "$RUNNER_TEMP/ssh_config"
+
+      - name: Verify SSH connectivity
+        run: |
+          set -euo pipefail
+          if ! output=$(ssh -F "$RUNNER_TEMP/ssh_config" deploy-target \
+              'echo "connected as $(id -un) on $(hostname)"' 2>&1); then
+            printf '%s\n' "$output" >&2
+            case "$output" in
+              *"Connection refused"*)  echo "::error::sshd refused the connection - check DEPLOY_PORT" >&2 ;;
+              *"Could not resolve"*)   echo "::error::DEPLOY_HOST does not resolve" >&2 ;;
+              *"timed out"*|*"No route"*) echo "::error::deploy host unreachable - check firewall/sshd" >&2 ;;
+              *"Permission denied"*)   echo "::error::key rejected - add the public key to ~/.ssh/authorized_keys of DEPLOY_USER" >&2 ;;
+            esac
+            exit 1
+          fi
+          printf '%s\n' "$output"
+
+      - name: Log the host into the registry and pull the image
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+          GHCR_USER: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$GHCR_TOKEN" | ssh -F "$RUNNER_TEMP/ssh_config" deploy-target \
+            "podman login --authfile \"\$HOME/.config/containers/auth.json\" ghcr.io -u $(printf '%q' "$GHCR_USER") --password-stdin"
+          ssh -F "$RUNNER_TEMP/ssh_config" deploy-target \
+            "podman pull --authfile \"\$HOME/.config/containers/auth.json\" $(printf '%q' "$IMAGE")"
+
+      - name: Validate operator config and credentials (--check)
+        run: |
+          set -euo pipefail
+          ssh -F "$RUNNER_TEMP/ssh_config" deploy-target \
+            "APP=$(printf '%q' "$APP") IMAGE=$(printf '%q' "$IMAGE") sh -s" <<'SCRIPT'
+            set -e
+            cfg_dir="$HOME/.config/$APP"
+            if [ ! -f "$cfg_dir/config.yaml" ]; then
+              echo "error: $cfg_dir/config.yaml not found on the deploy host." >&2
+              echo "Create it from config.example.yaml (deploy/README.md, section 2)." >&2
+              exit 1
+            fi
+            mkdir -p "$cfg_dir/templates"
+            podman run --rm --network=host \
+              --userns=keep-id:uid=1001,gid=1001 \
+              --volume "$cfg_dir/config.yaml:/etc/$APP/config.yaml:ro,Z" \
+              --volume "$cfg_dir/templates:/etc/$APP/templates:ro,Z" \
+              "$IMAGE" --check
+          SCRIPT
+
+      - name: Install quadlet units
+        run: |
+          set -euo pipefail
+          # Units + the installer travel in one tar stream into a temp dir on
+          # the host; the temp dir is removed right after installation.
+          tar -cf - -C deploy "$APP.container" "$APP-data.volume" "$APP.timer" install-units.sh \
+            | ssh -F "$RUNNER_TEMP/ssh_config" deploy-target \
+                "tmp=\$(mktemp -d) && trap 'rm -rf \"\$tmp\"' EXIT && tar -xf - -C \"\$tmp\" && sh \"\$tmp/install-units.sh\" \"\$tmp\" $(printf '%q' "$APP") $(printf '%q' "$IMAGE")"
+
+      - name: Enable the schedule
+        run: |
+          set -euo pipefail
+          ssh -F "$RUNNER_TEMP/ssh_config" deploy-target "APP=$(printf '%q' "$APP") sh -s" <<'SCRIPT'
+            set -e
+            export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+            loginctl enable-linger "$(id -un)" 2>/dev/null || true
+            systemctl --user enable "$APP.timer"
+            # restart so a changed OnCalendar applies to an already running timer
+            systemctl --user restart "$APP.timer"
+            systemctl --user list-timers "$APP.timer" --no-pager
+          SCRIPT
+
+      - name: Ad-hoc dry run
+        if: github.event_name == 'workflow_dispatch' && inputs.dry_run
+        run: |
+          set -euo pipefail
+          ssh -F "$RUNNER_TEMP/ssh_config" deploy-target \
+            "APP=$(printf '%q' "$APP") IMAGE=$(printf '%q' "$IMAGE") sh -s" <<'SCRIPT'
+            set -e
+            cfg_dir="$HOME/.config/$APP"
+            podman run --rm --network=host --userns=keep-id:uid=1001,gid=1001 \
+              --volume "$cfg_dir/config.yaml:/etc/$APP/config.yaml:ro,Z" \
+              --volume "$cfg_dir/templates:/etc/$APP/templates:ro,Z" \
+              "$IMAGE" --dry-run
+          SCRIPT

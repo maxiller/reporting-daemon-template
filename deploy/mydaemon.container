@@ -1,0 +1,31 @@
+# Quadlet unit: ~/.config/containers/systemd/mydaemon.container
+# Started by mydaemon.timer from ~/.config/systemd/user/.
+[Unit]
+Description=mydaemon one-shot job
+Wants=network-online.target
+After=network-online.target
+
+[Container]
+# The deploy workflow rewrites this line to ghcr.io/<owner>/<repo>:latest
+# when it installs the unit, so the value here only matters for manual installs.
+Image=ghcr.io/OWNER/mydaemon:latest
+ContainerName=mydaemon
+
+# The image runs as uid 1001; keep-id maps it to the deploy user, so the
+# config (with tokens) can stay chmod 600.
+UserNS=keep-id:uid=1001,gid=1001
+Volume=%h/.config/mydaemon/config.yaml:/etc/mydaemon/config.yaml:ro,Z
+
+# Optional operator-managed template; empty dir = packaged default.
+Volume=%h/.config/mydaemon/templates:/etc/mydaemon/templates:ro,Z
+
+# State between runs. A named volume inherits the image's ownership; a bind
+# mount would not be writable by the container user under rootless podman.
+Volume=mydaemon-data.volume:/var/lib/mydaemon:Z
+
+[Service]
+# One-shot container; the timer decides when the next run happens.
+Restart=no
+
+[Install]
+WantedBy=default.target

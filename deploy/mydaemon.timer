@@ -1,0 +1,16 @@
+# Plain systemd timer: ~/.config/systemd/user/mydaemon.timer
+# Quadlet does not handle .timer units; systemd reads this file directly.
+# It triggers mydaemon.service, generated from mydaemon.container.
+[Unit]
+Description=Run mydaemon on a schedule
+
+[Timer]
+# Weekdays at 09:00 local time. Check with: systemd-analyze calendar 'Mon..Fri *-*-* 09:00:00'
+OnCalendar=Mon..Fri *-*-* 09:00:00
+RandomizedDelaySec=10min
+# If the machine was off at the scheduled time, run right after boot.
+Persistent=true
+Unit=mydaemon.service
+
+[Install]
+WantedBy=timers.target

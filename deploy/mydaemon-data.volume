@@ -1,0 +1,3 @@
+# Quadlet volume: ~/.config/containers/systemd/mydaemon-data.volume
+# Becomes the podman volume "systemd-mydaemon-data". Holds state.json.
+[Volume]

@@ -1,0 +1,17 @@
+# mydaemon configuration.
+# On the deploy host: ~/.config/mydaemon/config.yaml (chmod 600), created by the operator.
+# Locally: copy to ./config.yaml (git-ignored) or pass --config PATH.
+
+source:
+  url: https://source.example.com/api
+  token: your-token
+  # timeout: 30
+
+sink:
+  url: https://chat.example.com/hooks/xxx
+  # token: optional-bearer-token
+
+# log_level: INFO
+# interval_seconds: 3600        # only for --loop; the timer schedule lives in deploy/mydaemon.timer
+# state_dir: /var/lib/mydaemon  # default comes from $MYDAEMON_STATE_DIR in the image
+# template_file: /etc/mydaemon/templates/message.md.j2
